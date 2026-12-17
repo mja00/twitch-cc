@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/mja00/twitch-cc/compare/v0.2.0...v0.3.0) (2026-12-17)
+
+
+### Features
+
+* add moonshine medium and small streaming models ([1a3cf64](https://github.com/mja00/twitch-cc/commit/1a3cf649384ed5b609468e9138776a8393f33a6b))
+
 ## [0.2.0](https://github.com/mja00/twitch-cc/compare/v0.1.0...v0.2.0) (2026-09-26)
 
 
