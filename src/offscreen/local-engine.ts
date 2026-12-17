@@ -7,8 +7,14 @@ import {
 	Tensor,
 } from "@huggingface/transformers";
 import { SAMPLE_RATE } from "../shared/messages";
-import type { TransformersModel } from "../shared/settings";
+import type { MoonshineV2Model, TransformersModel } from "../shared/settings";
 import type { CaptionEngine, Emit } from "./engine";
+import { download, keepModelFiles, pruneStaleFiles } from "./model-cache";
+import {
+	MoonshineStream,
+	type MoonshineStreamingFiles,
+	MoonshineStreamingModel,
+} from "./moonshine-streaming";
 import { cleanTranscript } from "./transcript-cleanup";
 
 env.allowLocalModels = false;
@@ -79,6 +85,51 @@ const MODEL_SPECS: Record<TransformersModel, ModelSpec> = {
 	},
 };
 
+interface ModelFile {
+	name: string;
+	bytes: number;
+}
+
+interface MoonshineV2Spec {
+	/** Moonshine's CDN never overwrites a dated directory, which pins the weights. */
+	base: string;
+	files: Record<keyof MoonshineStreamingFiles, ModelFile>;
+}
+
+const MOONSHINE_V2_SPECS: Record<MoonshineV2Model, MoonshineV2Spec> = {
+	"moonshine-medium": {
+		base: "https://download.moonshine.ai/model/medium-streaming-en/quantized_26_11_02/",
+		files: {
+			config: { name: "streaming_config.json", bytes: 513 },
+			tokenizer: { name: "tokenizer.bin", bytes: 249_974 },
+			frontendModel: { name: "frontend.model.ort", bytes: 28_768 },
+			frontendWeights: { name: "frontend.weights.ort", bytes: 11_889_512 },
+			encoder: { name: "encoder.ort", bytes: 94_705_336 },
+			adapter: { name: "adapter.ort", bytes: 3_651_256 },
+			crossKv: { name: "cross_kv.ort", bytes: 11_643_720 },
+			decoderKv: { name: "decoder_kv.ort", bytes: 147_137_432 },
+		},
+	},
+	"moonshine-small": {
+		base: "https://download.moonshine.ai/model/small-streaming-en/quantized_26_11_02/",
+		files: {
+			config: { name: "streaming_config.json", bytes: 512 },
+			tokenizer: { name: "tokenizer.bin", bytes: 249_974 },
+			frontendModel: { name: "frontend.model.ort", bytes: 26_992 },
+			frontendWeights: { name: "frontend.weights.ort", bytes: 7_769_416 },
+			encoder: { name: "encoder.ort", bytes: 44_148_536 },
+			adapter: { name: "adapter.ort", bytes: 2_870_320 },
+			crossKv: { name: "cross_kv.ort", bytes: 5_356_496 },
+			decoderKv: { name: "decoder_kv.ort", bytes: 82_043_616 },
+		},
+	},
+};
+for (const spec of Object.values(MOONSHINE_V2_SPECS)) {
+	keepModelFiles(
+		Object.values(spec.files).map((file) => spec.base + file.name),
+	);
+}
+
 function generationOptions(spec: ModelSpec, samples: number) {
 	const seconds = samples / SAMPLE_RATE;
 	return {
@@ -87,8 +138,17 @@ function generationOptions(spec: ModelSpec, samples: number) {
 	};
 }
 
+/** Transcribes the growing audio of one VAD segment; `final` marks its last call. */
+interface Recognizer {
+	transcribe(
+		audio: Float32Array,
+		segment: number,
+		final: boolean,
+	): Promise<string>;
+}
+
 interface Models {
-	asr: AutomaticSpeechRecognitionPipeline;
+	recognizer: Recognizer;
 	vad: PreTrainedModel;
 }
 
@@ -99,6 +159,10 @@ let vadPromise: Promise<PreTrainedModel> | null = null;
 const asrLoads = new Map<
 	TransformersModel,
 	Promise<AutomaticSpeechRecognitionPipeline>
+>();
+const moonshineLoads = new Map<
+	MoonshineV2Model,
+	Promise<MoonshineStreamingModel>
 >();
 const progressListeners = new Set<ProgressListener>();
 /** Transformers.js can't interleave two generate() calls safely, and FIFO order keeps captions in sequence. */
@@ -185,6 +249,63 @@ function loadAsr(
 	return promise;
 }
 
+/** Each Transformers.js call re-transcribes the whole segment from scratch. */
+function pipelineRecognizer(
+	asr: AutomaticSpeechRecognitionPipeline,
+	spec: ModelSpec,
+): Recognizer {
+	return {
+		transcribe(audio) {
+			const options = generationOptions(spec, audio.length);
+			const run = asrQueue.then(async () => {
+				const output = await asr(audio, options as never);
+				return Array.isArray(output) ? (output[0]?.text ?? "") : output.text;
+			});
+			asrQueue = run.catch(() => undefined);
+			return run;
+		},
+	};
+}
+
+async function createMoonshineV2(
+	spec: MoonshineV2Spec,
+): Promise<MoonshineStreamingModel> {
+	const loaded: Record<string, number> = {};
+	let total = 0;
+	for (const file of Object.values(spec.files)) total += file.bytes;
+	const entries = await Promise.all(
+		Object.entries(spec.files).map(async ([key, file]) => {
+			const bytes = await download(spec.base + file.name, (count) => {
+				loaded[file.name] = count;
+				let sum = 0;
+				for (const value of Object.values(loaded)) sum += value;
+				for (const listener of progressListeners) listener((sum / total) * 100);
+			});
+			return [key, bytes] as const;
+		}),
+	);
+	void pruneStaleFiles();
+	return MoonshineStreamingModel.create(
+		Object.fromEntries(entries) as unknown as MoonshineStreamingFiles,
+	);
+}
+
+async function loadRecognizer(
+	model: TransformersModel | MoonshineV2Model,
+): Promise<Recognizer> {
+	if (model === "moonshine-medium" || model === "moonshine-small") {
+		let load = moonshineLoads.get(model);
+		if (!load) {
+			load = createMoonshineV2(MOONSHINE_V2_SPECS[model]);
+			moonshineLoads.set(model, load);
+			load.catch(() => moonshineLoads.delete(model));
+		}
+		// Sessions are shared; the streaming state is per engine.
+		return new MoonshineStream(await load);
+	}
+	return pipelineRecognizer(await loadAsr(model), MODEL_SPECS[model]);
+}
+
 function loadVad(): Promise<PreTrainedModel> {
 	vadPromise ??= AutoModel.from_pretrained("onnx-community/silero-vad", {
 		config: { model_type: "custom" } as never,
@@ -208,8 +329,9 @@ function concat(chunks: Float32Array[], length: number): Float32Array {
 }
 
 /**
- * Moonshine is not a streaming model, so speech is segmented with Silero VAD and the growing
- * segment is re-transcribed for interim captions until a pause (or length cap) finalizes it.
+ * Speech is segmented with Silero VAD and the growing segment is transcribed for interim captions
+ * until a pause (or length cap) finalizes it. Moonshine v2 encodes each segment's audio once;
+ * the Transformers.js models re-transcribe it from scratch on every update.
  */
 export class LocalEngine implements CaptionEngine {
 	private models: Models | null = null;
@@ -231,7 +353,6 @@ export class LocalEngine implements CaptionEngine {
 	private segmentId = 0;
 	private lastInterimSamples = 0;
 	private interimBusy = false;
-	private readonly spec: ModelSpec;
 
 	private readonly onProgress: ProgressListener = (progress) => {
 		this.emit({
@@ -243,20 +364,19 @@ export class LocalEngine implements CaptionEngine {
 	};
 
 	constructor(
-		model: TransformersModel,
+		model: TransformersModel | MoonshineV2Model,
 		private readonly emit: Emit,
 	) {
-		this.spec = MODEL_SPECS[model];
 		this.emit({
 			type: "status",
 			state: "loading",
 			detail: "Loading caption model…",
 		});
 		progressListeners.add(this.onProgress);
-		Promise.all([loadAsr(model), loadVad()])
-			.then(([asr, vad]) => {
+		Promise.all([loadRecognizer(model), loadVad()])
+			.then(([recognizer, vad]) => {
 				if (this.stopped) return;
-				this.models = { asr, vad };
+				this.models = { recognizer, vad };
 				this.emit({ type: "status", state: "ready" });
 			})
 			.catch((error: unknown) => {
@@ -369,7 +489,7 @@ export class LocalEngine implements CaptionEngine {
 		this.interimBusy = true;
 		this.lastInterimSamples = this.segmentSamples;
 		const id = this.segmentId;
-		this.transcribe(concat(this.segment, this.segmentSamples))
+		this.transcribe(concat(this.segment, this.segmentSamples), id, false)
 			.then((text) => {
 				if (!this.stopped && id === this.segmentId && text) {
 					this.emit({ type: "caption", text, final: false });
@@ -385,6 +505,7 @@ export class LocalEngine implements CaptionEngine {
 
 	private finalizeSegment() {
 		const audio = concat(this.segment, this.segmentSamples);
+		const id = this.segmentId;
 		this.segment = [];
 		this.segmentSamples = 0;
 		this.silenceSamples = 0;
@@ -395,7 +516,7 @@ export class LocalEngine implements CaptionEngine {
 			this.emit({ type: "caption", text: "", final: true });
 			return;
 		}
-		this.transcribe(audio)
+		this.transcribe(audio, id, true)
 			.then((text) => {
 				if (!this.stopped) this.emit({ type: "caption", text, final: true });
 			})
@@ -404,18 +525,14 @@ export class LocalEngine implements CaptionEngine {
 			);
 	}
 
-	private transcribe(audio: Float32Array): Promise<string> {
-		const asr = this.models?.asr;
-		if (!asr) return Promise.resolve("");
-		const options = generationOptions(this.spec, audio.length);
-		const run = asrQueue.then(async () => {
-			const output = await asr(audio, options as never);
-			const text = Array.isArray(output)
-				? (output[0]?.text ?? "")
-				: output.text;
-			return cleanTranscript(text);
-		});
-		asrQueue = run.catch(() => undefined);
-		return run;
+	private async transcribe(
+		audio: Float32Array,
+		segment: number,
+		final: boolean,
+	): Promise<string> {
+		if (!this.models) return "";
+		return cleanTranscript(
+			await this.models.recognizer.transcribe(audio, segment, final),
+		);
 	}
 }

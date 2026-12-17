@@ -2,6 +2,7 @@ import * as ort from "onnxruntime-web/webgpu";
 import type { CaptionLanguage, NemotronModel } from "../shared/settings";
 import type { CaptionEngine, Emit } from "./engine";
 import { LogMelExtractor, MEL_BINS } from "./log-mel";
+import { download, keepModelFiles, pruneStaleFiles } from "./model-cache";
 
 // MV3 forbids remote code, so ONNX Runtime's wasm ships inside the extension.
 ort.env.wasm.wasmPaths = chrome.runtime.getURL("ort/");
@@ -83,7 +84,11 @@ const MODEL_SPECS: Record<NemotronModel, NemotronSpec> = {
 		},
 	},
 };
-const CACHE_NAME = "twitch-cc-models";
+for (const spec of Object.values(MODEL_SPECS)) {
+	keepModelFiles(
+		Object.values(spec.files).map((file) => spec.base + file.name),
+	);
+}
 
 const ENCODER_DIM = 1024;
 const PREDICTOR_DIM = 640;
@@ -112,42 +117,6 @@ const modelLoads = new Map<NemotronModel, Promise<Model>>();
 const progressListeners = new Set<ProgressListener>();
 /** ORT sessions are shared by every tab and can't run overlapping calls, so chunks run in FIFO order. */
 let inferenceQueue: Promise<unknown> = Promise.resolve();
-
-async function download(
-	url: string,
-	onBytes: (loaded: number) => void,
-): Promise<Uint8Array<ArrayBuffer>> {
-	const cache = await caches.open(CACHE_NAME);
-	const cached = await cache.match(url);
-	if (cached) {
-		const bytes = new Uint8Array(await cached.arrayBuffer());
-		onBytes(bytes.length);
-		return bytes;
-	}
-
-	const response = await fetch(url);
-	if (!response.ok || !response.body) {
-		throw new Error(`${url} download failed (HTTP ${response.status})`);
-	}
-	const chunks: Uint8Array[] = [];
-	let loaded = 0;
-	const reader = response.body.getReader();
-	for (;;) {
-		const { done, value } = await reader.read();
-		if (done) break;
-		chunks.push(value);
-		loaded += value.length;
-		onBytes(loaded);
-	}
-	const bytes = new Uint8Array(loaded);
-	let offset = 0;
-	for (const chunk of chunks) {
-		bytes.set(chunk, offset);
-		offset += chunk.length;
-	}
-	await cache.put(url, new Response(bytes));
-	return bytes;
-}
 
 async function loadModel(spec: NemotronSpec): Promise<Model> {
 	const gpu = (
@@ -214,19 +183,6 @@ async function loadModel(spec: NemotronSpec): Promise<Model> {
 		spec.prompts?.auto ?? null,
 	);
 	return model;
-}
-
-/** Drops files from older pinned revisions, which would otherwise keep hundreds of MB each. */
-async function pruneStaleFiles() {
-	const current = new Set<string>();
-	for (const spec of Object.values(MODEL_SPECS)) {
-		for (const file of Object.values(spec.files))
-			current.add(spec.base + file.name);
-	}
-	const cache = await caches.open(CACHE_NAME);
-	for (const request of await cache.keys()) {
-		if (!current.has(request.url)) await cache.delete(request);
-	}
 }
 
 function getModel(key: NemotronModel): Promise<Model> {

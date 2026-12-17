@@ -1,9 +1,11 @@
 export type Engine = "local" | "deepgram";
 /** Models run through Transformers.js pipelines with VAD segmentation. */
 export type TransformersModel = "cohere" | "base" | "tiny";
+/** Moonshine v2 streaming exports run directly on ONNX Runtime Web's CPU backend, with VAD segmentation. */
+export type MoonshineV2Model = "moonshine-medium" | "moonshine-small";
 /** Cache-aware streaming RNNT models run directly on ONNX Runtime Web. */
 export type NemotronModel = "nemotron" | "nemotron-multilingual";
-export type LocalModel = TransformersModel | NemotronModel;
+export type LocalModel = TransformersModel | MoonshineV2Model | NemotronModel;
 /** Transcription-ready locales of Nemotron 3.5, plus automatic detection. */
 export type CaptionLanguage =
 	| "auto"

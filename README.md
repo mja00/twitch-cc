@@ -17,6 +17,8 @@ A Chromium extension (Helium, Chrome, Edge, Brave) that adds realtime captions t
 | On-device (default) | [Cohere Transcribe 03-2026](https://huggingface.co/CohereLabs/cohere-transcribe-03-2026) | ~1.5 GB | Most accurate (5.4% average WER on the Open ASR Leaderboard). Needs WebGPU with 16-bit float support. |
 | On-device | [Nemotron Speech Streaming 0.6B](https://huggingface.co/mja00/nemotron-speech-streaming-en-0.6b-webgpu) | ~715 MB | Native streaming in 0.56 s chunks: captions grow word by word and are never rewritten (7.1% average WER). Needs WebGPU. |
 | On-device | [Nemotron 3.5 Streaming 0.6B](https://huggingface.co/mja00/nemotron-3.5-asr-streaming-0.6b-webgpu) | ~780 MB | The same streaming design for 19 locales (English, Spanish, French, German, Italian, Portuguese, Dutch, Turkish, Russian, Arabic, Hindi, Japanese, Korean, Vietnamese, Ukrainian), with a language setting or automatic detection. Needs WebGPU. |
+| On-device | [Moonshine Medium Streaming](https://huggingface.co/moonshine-ai/moonshine-streaming-medium) | ~270 MB | Runs on the CPU, so it needs no WebGPU or 16-bit float support. Each segment's audio is encoded only once (6.65% average WER). |
+| On-device | [Moonshine Small Streaming](https://huggingface.co/moonshine-ai/moonshine-streaming-small) | ~145 MB | The same design at half the size, for slower CPUs (7.84% average WER). |
 | On-device | [Moonshine Base](https://huggingface.co/onnx-community/moonshine-base-ONNX) | ~155 MB | Lighter, runs on older GPUs or the CPU fallback. |
 | On-device | [Moonshine Tiny](https://huggingface.co/onnx-community/moonshine-tiny-ONNX) | ~80 MB | Fastest and smallest. |
 | Deepgram | Nova-3 / Nova-2 | none | Cloud, billed to your Deepgram account. |
@@ -76,11 +78,11 @@ bun test           # unit tests
 | Piece | Files | Role |
 | --- | --- | --- |
 | Content script | `src/content.ts`, `src/content/*` | Finds the player, draws the overlay and CC button, and captures audio. An AudioWorklet (`src/audio-worklet.ts`) resamples it to 16 kHz PCM. |
-| Offscreen document | `src/offscreen.ts`, `src/offscreen/*` | Runs one transcription engine per tab: Silero VAD plus Cohere or Moonshine, Nemotron on ONNX Runtime Web, or a Deepgram WebSocket. Closes after 5 idle minutes to free GPU memory. |
+| Offscreen document | `src/offscreen.ts`, `src/offscreen/*` | Runs one transcription engine per tab: Silero VAD plus Cohere or Moonshine, Nemotron on ONNX Runtime Web, or a Deepgram WebSocket. Closes after 5 idle minutes to free model memory. |
 | Service worker | `src/background.ts` | Creates and closes the offscreen document. |
 | Settings | `src/settings.ts`, `static/settings.html` | Popup and options page backed by `chrome.storage.local`. |
 
-Cohere and Moonshine are not natively streaming. Speech is segmented with Silero VAD, and the growing segment is re-transcribed for interim captions until a pause finalizes it. The Nemotron models are cache-aware RNNTs: `src/offscreen/log-mel.ts` computes their features incrementally, and `src/offscreen/nemotron-engine.ts` encodes each 0.56 s chunk once and carries the encoder cache forward.
+Cohere and Moonshine are segmented with Silero VAD, and each growing segment is transcribed again for interim captions until a pause finalizes it. Cohere and Moonshine Base and Tiny re-run the whole segment every time. The Moonshine Streaming models (`src/offscreen/moonshine-streaming.ts`) run Moonshine's own streaming export: new audio passes through the frontend and encoder once, and each update only re-runs the decoder, seeded with the previous transcript. The Nemotron models are cache-aware RNNTs: `src/offscreen/log-mel.ts` computes their features incrementally, and `src/offscreen/nemotron-engine.ts` encodes each 0.56 s chunk once and carries the encoder cache forward.
 
 ### Releases
 
